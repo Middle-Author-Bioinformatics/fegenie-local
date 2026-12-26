@@ -64,6 +64,8 @@ from email.mime.text import MIMEText
 from pathlib import Path
 from typing import Iterable
 
+from mab_usage import UsageJob
+
 import boto3
 from botocore.config import Config
 from botocore.exceptions import ClientError
@@ -585,140 +587,142 @@ def process_job(args, s3, prefix: str) -> None:
         logging.info("Skipping %s; no manifest file found yet.", prefix)
         return
 
-    job_root = Path(args.work_root) / f"fegenie-{slug}"
-    if job_root.exists():
-        # Preserve logs, uploaded inputs and partial outputs before a retry.
-        attempts = Path(args.work_root) / "previous_attempts"
-        attempts.mkdir(parents=True, exist_ok=True)
-        backup = attempts / f"{job_root.name}-{time.time_ns()}"
-        job_root.rename(backup)
-        logging.info("Preserved previous attempt at %s", backup)
-    job_dir = job_root / "input"
-    bins_dir = job_root / "bins"
-    out_dir = job_root / "fegenie_out"
-    final_dir = job_root / "frontend_results"
-    log_path = job_root / "run.log"
-    job_root.mkdir(parents=True, exist_ok=True)
+    with UsageJob('FeGenie', prefix, f"s3://{args.input_bucket}", log_path=str(Path(args.work_root) / f"fegenie-{slug}" / "run.log")) as usage:
+        job_root = Path(args.work_root) / f"fegenie-{slug}"
+        if job_root.exists():
+            # Preserve logs, uploaded inputs and partial outputs before a retry.
+            attempts = Path(args.work_root) / "previous_attempts"
+            attempts.mkdir(parents=True, exist_ok=True)
+            backup = attempts / f"{job_root.name}-{time.time_ns()}"
+            job_root.rename(backup)
+            logging.info("Preserved previous attempt at %s", backup)
+        job_dir = job_root / "input"
+        bins_dir = job_root / "bins"
+        out_dir = job_root / "fegenie_out"
+        final_dir = job_root / "frontend_results"
+        log_path = job_root / "run.log"
+        job_root.mkdir(parents=True, exist_ok=True)
 
-    put_json(
-        s3,
-        args.results_bucket,
-        status_key,
-        {"slug": slug, "state": "running", "started_at": utc_now(), "input_prefix": prefix},
-    )
-
-    completed = False
-    try:
-        download_prefix(s3, args.input_bucket, prefix, job_dir)
-        manifest_path = job_dir / Path(manifest_key).name
-        manifest = parse_manifest(manifest_path, fallback_slug=slug)
-        bin_ext, normalized_inputs = prepare_bins(job_dir, bins_dir)
-
-        with log_path.open("w", encoding="utf-8") as log_handle:
-            log_handle.write(f"FeGenie worker started {utc_now()}\n")
-            log_handle.write(f"Slug: {slug}\n")
-            log_handle.write(f"Input files: {[p.name for p in normalized_inputs]}\n")
-            log_handle.flush()
-            if bin_ext == "gbk":
-                check_genbank_helper(args, log_handle)
-            cmd = build_fegenie_command(args, manifest, bins_dir, out_dir, bin_ext)
-            run_command(cmd, log_handle)
-
-            final_dir.mkdir(parents=True, exist_ok=True)
-            heatmap_src = first_existing(out_dir, ["FeGenie-heatmap-data.csv", "heatmap-data.csv"])
-            gene_src = first_existing(out_dir, ["FeGenie-geneSummary.csv", "geneSummary.csv"])
-            if not heatmap_src:
-                raise RuntimeError("Could not find FeGenie-heatmap-data.csv in output directory.")
-            if not gene_src:
-                raise RuntimeError("Could not find FeGenie-geneSummary.csv in output directory.")
-
-            heatmap_dest = final_dir / "FeGenie-heatmap-data.csv"
-            gene_dest = final_dir / "FeGenie-geneSummary.csv"
-            report_dest = final_dir / "fegenie-report.html"
-            normalize_heatmap(heatmap_src, heatmap_dest)
-            normalize_gene_summary(gene_src, gene_dest)
-            maybe_generate_report(args, job_root, out_dir, report_dest, manifest, heatmap_dest, gene_dest, log_handle)
-
-        tar_path = job_root / "raw-results.tar.gz"
-        make_tarball(out_dir, tar_path)
-
-        upload_file(s3, args.results_bucket, f"{result_prefix}FeGenie-heatmap-data.csv", final_dir / "FeGenie-heatmap-data.csv", "text/csv")
-        upload_file(s3, args.results_bucket, f"{result_prefix}FeGenie-geneSummary.csv", final_dir / "FeGenie-geneSummary.csv", "text/csv")
-        upload_file(s3, args.results_bucket, f"{result_prefix}fegenie-report.html", final_dir / "fegenie-report.html", "text/html")
-        upload_file(s3, args.results_bucket, f"{result_prefix}raw-results.tar.gz", tar_path, "application/gzip")
-        upload_file(s3, args.results_bucket, f"{result_prefix}run.log", log_path, "text/plain")
-
-        result_url = f"{args.app_url.rstrip('/')}/#fegenie/results-{slug}" if args.app_url else ""
         put_json(
             s3,
             args.results_bucket,
             status_key,
-            {
-                "slug": slug,
-                "state": "complete",
-                "completed_at": utc_now(),
-                "result_prefix": result_prefix,
-                "result_url": result_url,
-                "files": [
-                    "FeGenie-geneSummary.csv",
-                    "FeGenie-heatmap-data.csv",
-                    "fegenie-report.html",
-                    "raw-results.tar.gz",
-                    "run.log",
-                ],
-            },
+            {"slug": slug, "state": "running", "started_at": utc_now(), "input_prefix": prefix},
         )
 
-        completed = True
-        if args.ses_sender and manifest.submitter_email:
-            body = (
-                f"Hi {manifest.submitter_name or 'there'},\n\n"
-                f"Your FeGenie job is complete.\n\n"
-                f"Result code: {slug}\n"
-                f"Results URL: {result_url or '(configure --app-url to include this)'}\n\n"
-                "Results are retained according to the S3 lifecycle rule on the results bucket.\n"
-            )
-            try:
-                send_ses_email(args, manifest, "Your FeGenie results are ready", body)
-            except Exception:
-                logging.exception("Results completed, but the notification could not be sent.")
-
-        logging.info("Completed job %s -> s3://%s/%s", slug, args.results_bucket, result_prefix)
-
-    except Exception as e:
-        logging.exception("Job %s failed", slug)
-        put_json(
-            s3,
-            args.results_bucket,
-            status_key,
-            {
-                "slug": slug, "state": "failed", "failed_at": utc_now(),
-                "error_code": "missing_genbank_helper" if isinstance(e, MissingGenBankHelper) else "analysis_failed",
-                "message": (
-                    "The server is missing a dependency for GenBank inputs. Contact MAB with your result code."
-                    if isinstance(e, MissingGenBankHelper)
-                    else "The analysis failed. Contact MAB with your result code."
-                ),
-            },
-        )
-        # Keep the detailed exception private; the browser receives a safe message.
-        with log_path.open("a", encoding="utf-8") as log_handle:
-            log_handle.write(f"\nWorker failure: {e}\n")
+        completed = False
         try:
-            manifest = parse_manifest(job_dir / Path(manifest_key).name, fallback_slug=slug)
-            send_ses_email(
-                args,
-                manifest,
-                "FeGenie job failed",
-                f"Your FeGenie analysis failed. Contact MAB with result code {slug}.",
+            download_prefix(s3, args.input_bucket, prefix, job_dir)
+            manifest_path = job_dir / Path(manifest_key).name
+            manifest = parse_manifest(manifest_path, fallback_slug=slug)
+            bin_ext, normalized_inputs = prepare_bins(job_dir, bins_dir)
+
+            with log_path.open("w", encoding="utf-8") as log_handle:
+                log_handle.write(f"FeGenie worker started {utc_now()}\n")
+                log_handle.write(f"Slug: {slug}\n")
+                log_handle.write(f"Input files: {[p.name for p in normalized_inputs]}\n")
+                log_handle.flush()
+                if bin_ext == "gbk":
+                    check_genbank_helper(args, log_handle)
+                cmd = build_fegenie_command(args, manifest, bins_dir, out_dir, bin_ext)
+                run_command(cmd, log_handle)
+
+                final_dir.mkdir(parents=True, exist_ok=True)
+                heatmap_src = first_existing(out_dir, ["FeGenie-heatmap-data.csv", "heatmap-data.csv"])
+                gene_src = first_existing(out_dir, ["FeGenie-geneSummary.csv", "geneSummary.csv"])
+                if not heatmap_src:
+                    raise RuntimeError("Could not find FeGenie-heatmap-data.csv in output directory.")
+                if not gene_src:
+                    raise RuntimeError("Could not find FeGenie-geneSummary.csv in output directory.")
+
+                heatmap_dest = final_dir / "FeGenie-heatmap-data.csv"
+                gene_dest = final_dir / "FeGenie-geneSummary.csv"
+                report_dest = final_dir / "fegenie-report.html"
+                normalize_heatmap(heatmap_src, heatmap_dest)
+                normalize_gene_summary(gene_src, gene_dest)
+                maybe_generate_report(args, job_root, out_dir, report_dest, manifest, heatmap_dest, gene_dest, log_handle)
+
+            tar_path = job_root / "raw-results.tar.gz"
+            make_tarball(out_dir, tar_path)
+
+            upload_file(s3, args.results_bucket, f"{result_prefix}FeGenie-heatmap-data.csv", final_dir / "FeGenie-heatmap-data.csv", "text/csv")
+            upload_file(s3, args.results_bucket, f"{result_prefix}FeGenie-geneSummary.csv", final_dir / "FeGenie-geneSummary.csv", "text/csv")
+            upload_file(s3, args.results_bucket, f"{result_prefix}fegenie-report.html", final_dir / "fegenie-report.html", "text/html")
+            upload_file(s3, args.results_bucket, f"{result_prefix}raw-results.tar.gz", tar_path, "application/gzip")
+            upload_file(s3, args.results_bucket, f"{result_prefix}run.log", log_path, "text/plain")
+
+            result_url = f"{args.app_url.rstrip('/')}/#fegenie/results-{slug}" if args.app_url else ""
+            put_json(
+                s3,
+                args.results_bucket,
+                status_key,
+                {
+                    "slug": slug,
+                    "state": "complete",
+                    "completed_at": utc_now(),
+                    "result_prefix": result_prefix,
+                    "result_url": result_url,
+                    "files": [
+                        "FeGenie-geneSummary.csv",
+                        "FeGenie-heatmap-data.csv",
+                        "fegenie-report.html",
+                        "raw-results.tar.gz",
+                        "run.log",
+                    ],
+                },
             )
-        except Exception:
-            logging.exception("Unable to send failure notification.")
-        if args.job or not args.continue_on_error:
-            raise
-    finally:
-        if args.clean and completed and job_root.exists():
-            shutil.rmtree(job_root)
+
+            completed = True
+            if args.ses_sender and manifest.submitter_email:
+                body = (
+                    f"Hi {manifest.submitter_name or 'there'},\n\n"
+                    f"Your FeGenie job is complete.\n\n"
+                    f"Result code: {slug}\n"
+                    f"Results URL: {result_url or '(configure --app-url to include this)'}\n\n"
+                    "Results are retained according to the S3 lifecycle rule on the results bucket.\n"
+                )
+                try:
+                    send_ses_email(args, manifest, "Your FeGenie results are ready", body)
+                except Exception:
+                    logging.exception("Results completed, but the notification could not be sent.")
+
+            logging.info("Completed job %s -> s3://%s/%s", slug, args.results_bucket, result_prefix)
+
+        except Exception as e:
+            usage.fail(str(e))
+            logging.exception("Job %s failed", slug)
+            put_json(
+                s3,
+                args.results_bucket,
+                status_key,
+                {
+                    "slug": slug, "state": "failed", "failed_at": utc_now(),
+                    "error_code": "missing_genbank_helper" if isinstance(e, MissingGenBankHelper) else "analysis_failed",
+                    "message": (
+                        "The server is missing a dependency for GenBank inputs. Contact MAB with your result code."
+                        if isinstance(e, MissingGenBankHelper)
+                        else "The analysis failed. Contact MAB with your result code."
+                    ),
+                },
+            )
+            # Keep the detailed exception private; the browser receives a safe message.
+            with log_path.open("a", encoding="utf-8") as log_handle:
+                log_handle.write(f"\nWorker failure: {e}\n")
+            try:
+                manifest = parse_manifest(job_dir / Path(manifest_key).name, fallback_slug=slug)
+                send_ses_email(
+                    args,
+                    manifest,
+                    "FeGenie job failed",
+                    f"Your FeGenie analysis failed. Contact MAB with result code {slug}.",
+                )
+            except Exception:
+                logging.exception("Unable to send failure notification.")
+            if args.job or not args.continue_on_error:
+                raise
+        finally:
+            if args.clean and completed and job_root.exists():
+                shutil.rmtree(job_root)
 
 
 def acquire_lock(lock_path: Path):
